@@ -24,7 +24,8 @@ const maxUnsettledRounds = 4
 type receiveRecovery struct {
 	recovering bool
 	reconnects uint64
-	// failure is the last failed settlement or renewal that no lookup has followed yet.
+	// failure is the last failed settlement or renewal that no confirmed
+	// settlement or lookup has followed yet.
 	failure   error
 	unsettled int
 }
@@ -65,7 +66,9 @@ func (c *Consumer) resumeReceive(
 			state.recovered(current, outage)
 			return nil, false
 		}
-		if parent.Err() != nil || !retryableLookupError(err) {
+		// A forced reconnect ends active requests with this error.
+		reconnected := errors.Is(err, nats.ErrConnectionClosed) && c.connectionError() == nil
+		if parent.Err() != nil || (!reconnected && !retryableLookupError(err)) {
 			return err, stopped
 		}
 		outage = true

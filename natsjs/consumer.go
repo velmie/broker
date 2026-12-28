@@ -228,6 +228,7 @@ func (c *Consumer) consume(
 			err, interrupted := run.process(message, maxDeliver, required, handler)
 			if err == nil {
 				recovery.unsettled = 0
+				recovery.failure = nil
 				continue
 			}
 			if !interrupted || parent.Err() != nil {

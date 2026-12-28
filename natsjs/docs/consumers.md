@@ -152,7 +152,8 @@ A timeout, a missing responder or a lost connection during settlement or renewal
 does not stop `Run` for pull and push consumers. The failure is reported as an
 ack, nak, term or renew observation with `OutcomeUnknown` and its original
 error. The rest of a fetched batch is processed as usual. Before the next
-receive, `Run` pauses briefly and looks up the bound consumer.
+receive, `Run` looks up the bound consumer. It pauses briefly first unless a
+later settlement in the batch was confirmed.
 
 The adapter does not repeat the request or the callback. If the server did not
 record the settlement, it redelivers the message after `AckWait`, within

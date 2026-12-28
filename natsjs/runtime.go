@@ -220,7 +220,8 @@ func (r *consumerRun) process(
 	if processingErr != nil {
 		r.record(ctx, Observation{Metadata: delivery.metadata, Operation: terminalName(result), Outcome: OutcomeSuppressed,
 			Disposition: result, Cause: cause, Err: processingErr})
-		return r.consumer.failure("delivery", processingErr), renew.recoverable(callbackErr, delivery.metadata.NumDelivered, maxDeliver)
+		return r.consumer.failure("delivery", processingErr),
+			renew.recoverable(callbackErr, callbackContextCause, delivery.metadata.NumDelivered, maxDeliver)
 	}
 	operation, err := r.validateResult(result, delivery, maxDeliver, required)
 	if err != nil {
@@ -248,12 +249,13 @@ func (r *consumerRun) process(
 }
 
 // recoverable reports whether redelivery can repeat the processing that a
-// failed renewal canceled. The server does not redeliver after the last attempt.
-func (w *renewal) recoverable(callbackErr error, delivered uint64, maxDeliver int) bool {
+// failed renewal canceled. contextCause is the cancellation cause of the delivery
+// context when the callback returned. The server does not redeliver after the last attempt.
+func (w *renewal) recoverable(callbackErr, contextCause error, delivered uint64, maxDeliver int) bool {
 	if w == nil || !w.interrupted || (maxDeliver > 0 && delivered >= uint64(maxDeliver)) {
 		return false
 	}
-	return callbackErr == nil || causedByRenewal(callbackErr, w.err)
+	return callbackErr == nil || (contextCause == w.err && causedByRenewal(callbackErr, w.err))
 }
 
 // causedByRenewal reports whether every cause of a callback error is the

@@ -244,15 +244,23 @@ func TestRunServiceContinuesAfterInterruptedSettlement(t *testing.T) {
 // client waits for its response.
 func forceReconnectAfterRequest(t *testing.T, r *interruptedRun) {
 	t.Helper()
+	afterRequest(r, func() {
+		if err := r.nc.ForceReconnect(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// afterRequest loses the next request and calls action while the client waits
+// for its response.
+func afterRequest(r *interruptedRun, action func()) {
 	r.dialer.link().discard.Store(true)
 	sent := r.nc.Stats().OutMsgs
 	go func() {
 		for r.nc.Stats().OutMsgs == sent {
 			time.Sleep(time.Millisecond)
 		}
-		if err := r.nc.ForceReconnect(); err != nil {
-			t.Error(err)
-		}
+		action()
 	}()
 }
 
@@ -341,6 +349,117 @@ func TestRunServiceContinuesAfterInterruptedRenewal(t *testing.T) {
 		t.Fatalf("calls=%d, want 2", calls.Load())
 	}
 	run.assertSettled(t, 1)
+}
+
+func TestRunServiceStopsOnCancellationBeforeRenewalFailure(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	renewing := make(chan struct{}, 10)
+	returned := make(chan struct{}, 10)
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationRenew && event.Outcome == natsjs.OutcomeStarted:
+			// Hold the admitted renewal until the callback has returned.
+			renewing <- struct{}{}
+			<-returned
+		case event.Operation == natsjs.OperationProcess && event.Outcome == natsjs.OutcomeFailed:
+			returned <- struct{}{}
+		case event.Operation == natsjs.OperationRenew && event.Outcome == natsjs.OutcomeUnknown:
+			run.dialer.link().discard.Store(false)
+		}
+	}
+	var calls atomic.Int32
+	repeated := make(chan error, 1)
+	handler := broker.NewTypedHandler(broker.DecodeJSON[struct{}], func(ctx context.Context, _ struct{}) error {
+		if calls.Add(1) > 1 {
+			repeated <- errors.New("callback repeated")
+			return nil
+		}
+		run.dialer.link().discard.Store(true)
+		<-renewing
+		own, cancel := context.WithCancel(ctx)
+		cancel()
+		return own.Err()
+	}, broker.WithKeepAlive(50*time.Millisecond))
+	run.publish(t, `{}`)
+	_, result := run.start(t, false, handler)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("result: %v, want the callback and renewal errors", err)
+		}
+	case err := <-repeated:
+		t.Fatal(err)
+	case <-time.After(testTimeout):
+		t.Fatal("run did not stop")
+	}
+}
+
+func TestRunServiceLookupInterruptedByReconnect(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	interrupted := make(chan error, 10)
+	confirmed := make(chan struct{}, 1)
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+			// The next request is the consumer lookup.
+			forceReconnectAfterRequest(t, run)
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeConfirmed:
+			confirmed <- struct{}{}
+		case event.Operation == natsjs.OperationFetch &&
+			(event.Outcome == natsjs.OutcomeInterrupted || event.Outcome == natsjs.OutcomeFailed):
+			interrupted <- event.Err
+		}
+	}
+	handler := broker.NewHandler(func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
+		if attempt(delivery) == 1 {
+			run.dialer.link().discard.Store(true)
+		}
+		return broker.Handled{}, nil
+	}, broker.WithRequirements(broker.AttemptsRequirement{}))
+	run.publish(t, "order")
+	stop, result := run.start(t, false, handler)
+	if err := receive(t, interrupted); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("lookup failure: %v, want %v", err, nats.ErrConnectionClosed)
+	}
+	select {
+	case <-confirmed:
+	case err := <-result:
+		t.Fatalf("run stopped: %v", err)
+	case <-time.After(testTimeout):
+		t.Fatal("message was not settled")
+	}
+	stop()
+	if err := receive(t, result); err != nil {
+		t.Fatalf("stop after recovery: %v", err)
+	}
+	run.assertSettled(t, 1)
+}
+
+func TestRunServiceStopsWhenConnectionClosesDuringLookup(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	fetches := make(chan string, 10)
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+			afterRequest(run, run.nc.Close)
+		case event.Operation == natsjs.OperationFetch && event.Outcome != natsjs.OutcomeIdle:
+			fetches <- event.Outcome
+		}
+	}
+	handler := broker.NewHandler(func(context.Context, broker.Delivery) (broker.Disposition, error) {
+		run.dialer.link().discard.Store(true)
+		return broker.Handled{}, nil
+	})
+	run.publish(t, "order")
+	_, result := run.start(t, false, handler)
+	if err := receive(t, result); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("result: %v, want %v", err, nats.ErrConnectionClosed)
+	}
+	for _, want := range []string{natsjs.OutcomeSucceeded, natsjs.OutcomeFailed} {
+		if got := receive(t, fetches); got != want {
+			t.Fatalf("fetch outcome %q, want %q", got, want)
+		}
+	}
 }
 
 func TestRunServiceStopsWhileSettlementRecovers(t *testing.T) {
@@ -710,6 +829,64 @@ func TestRunServiceSurvivesSeparateInterruptions(t *testing.T) {
 				t.Fatalf("result=%v extra interruptions=%d", err, len(unknown))
 			}
 		})
+	}
+}
+
+func TestRunServiceCountsFailuresAfterConfirmation(t *testing.T) {
+	const (
+		batch    = 2
+		messages = 5 * batch
+	)
+	run := newInterruptedRun(t, false)
+	run.config.BatchSize = batch
+	run.update(t, func(c *nats.ConsumerConfig) {
+		c.AckWait = time.Minute
+		c.MaxAckPending = messages
+	})
+	admin := reconnectConnection(t)
+	lookups, err := admin.SubscribeSync("$JS.API.CONSUMER.INFO." + run.config.Stream + "." + run.config.Consumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = admin.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	var confirmed atomic.Int32
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeConfirmed:
+			confirmed.Add(1)
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+			run.dialer.link().discard.Store(false)
+		}
+	}
+	// Only the last message of the first batch is settled. Four failed batches follow.
+	var calls atomic.Int32
+	handler := broker.NewHandler(func(context.Context, broker.Delivery) (broker.Disposition, error) {
+		run.dialer.link().discard.Store(calls.Add(1) != batch)
+		return broker.Handled{}, nil
+	})
+	for range messages {
+		run.publish(t, "order")
+	}
+	_, result := run.start(t, false, handler)
+	select {
+	case err = <-result:
+	case <-time.After(2 * testTimeout):
+		t.Fatal("run did not stop")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !failedOperation(err, natsjs.OperationAck) {
+		t.Fatalf("result: %v, want the acknowledgment failure", err)
+	}
+	if calls.Load() != messages || confirmed.Load() != 1 {
+		t.Fatalf("calls=%d, want %d; confirmed=%d, want 1", calls.Load(), messages, confirmed.Load())
+	}
+	if err = admin.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// One lookup at startup and one after each batch, including the first.
+	if pending, _, pendingErr := lookups.Pending(); pendingErr != nil || pending != 6 {
+		t.Fatalf("lookups=%d, want 6: %v", pending, pendingErr)
 	}
 }
 
