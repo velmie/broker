@@ -108,7 +108,12 @@ func (s *consumerInfoStub) ConsumerInfo(_, _ string, _ ...nats.JSOpt) (*nats.Con
 }
 
 func TestReconnectProbeRetriesTemporaryLookupFailure(t *testing.T) {
-	for _, temporary := range []error{nats.ErrTimeout, nats.ErrJetStreamNotEnabled, nats.ErrReconnectBufExceeded} {
+	unavailable := &nats.APIError{
+		Code:        503,
+		ErrorCode:   nats.JSErrCodeJetStreamNotAvailable,
+		Description: "JetStream system temporarily unavailable",
+	}
+	for _, temporary := range []error{nats.ErrTimeout, nats.ErrJetStreamNotEnabled, nats.ErrReconnectBufExceeded, unavailable} {
 		t.Run(temporary.Error(), func(t *testing.T) {
 			consumer := &Consumer{
 				config: ConsumerConfig{
@@ -118,12 +123,56 @@ func TestReconnectProbeRetriesTemporaryLookupFailure(t *testing.T) {
 				},
 			}
 			js := &consumerInfoStub{errors: []error{temporary, nats.ErrConsumerNotFound}}
-			if err, _ := consumer.probePullConsumer(context.Background(), js); !errors.Is(err, temporary) || !retryableLookupError(err) {
+			if err, _ := consumer.probeConsumer(context.Background(), js); !errors.Is(err, temporary) || !retryableLookupError(err) {
 				t.Fatalf("temporary lookup: %v", err)
 			}
-			err, _ := consumer.probePullConsumer(context.Background(), js)
+			err, _ := consumer.probeConsumer(context.Background(), js)
 			if !errors.Is(err, nats.ErrConsumerNotFound) || retryableLookupError(err) {
 				t.Fatalf("terminal lookup: %v", err)
+			}
+		})
+	}
+}
+
+func TestReceiveRecoveryCountsUnexplainedFailures(t *testing.T) {
+	failure := errors.New("settlement failed")
+	for _, tc := range []struct {
+		name    string
+		before  int
+		failure error
+		outage  bool
+		want    receiveRecovery
+	}{
+		{
+			name:    "failure",
+			before:  1,
+			failure: failure,
+			want:    receiveRecovery{unsettled: 2},
+		},
+		{
+			name:    "failure at the limit",
+			before:  maxUnsettledRounds - 1,
+			failure: failure,
+			want:    receiveRecovery{unsettled: maxUnsettledRounds, failure: failure},
+		},
+		{
+			name:    "failure during an outage",
+			before:  maxUnsettledRounds - 1,
+			failure: failure,
+			outage:  true,
+		},
+		{
+			name:   "lookup without a failure",
+			before: 1,
+			want:   receiveRecovery{unsettled: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := receiveRecovery{recovering: true, unsettled: tc.before, failure: tc.failure}
+			state.recovered(5, tc.outage)
+			tc.want.reconnects = 5
+			if state != tc.want {
+				t.Fatalf("state: %+v, want %+v", state, tc.want)
 			}
 		})
 	}

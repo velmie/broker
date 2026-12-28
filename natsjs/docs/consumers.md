@@ -143,13 +143,36 @@ Connection reconnect limits do not bound an outage of JetStream while the NATS
 connection remains connected. If the management service is unavailable, `Run`
 cannot conclusively distinguish unavailable topology from deleted topology.
 
-A restart that interrupts settlement or renewal can still make `Run` return an
-error. The adapter does not replay the callback or infer that an uncertain
-settlement failed. A supervisor may restart the process, and pending deliveries
-follow the server's redelivery policy.
-
 Push consumers use the native synchronous subscription's reconnect behavior.
 Pull receive recovery does not add a push recovery policy.
+
+## Recover settlement and renewal
+
+A timeout, a missing responder or a lost connection during settlement or renewal
+does not stop `Run` for pull and push consumers. The failure is reported as an
+ack, nak, term or renew observation with `OutcomeUnknown` and its original
+error. The rest of a fetched batch is processed as usual. Before the next
+receive, `Run` pauses briefly and looks up the bound consumer.
+
+The adapter does not repeat the request or the callback. If the server did not
+record the settlement, it redelivers the message after `AckWait`, within
+`MaxDeliver`. The pending delivery counts toward `MaxAckPending` until then.
+Handlers must tolerate a repeated delivery.
+
+`Run` returns the settlement or renewal error when:
+
+- the connection is closed or draining;
+- the server denies the acknowledgment;
+- it happens before four lookups in a row and the connection and the lookups
+  work. A confirmed settlement or an outage resets the count;
+- a renewal fails on the last attempt allowed by `MaxDeliver`, because the
+  server does not redeliver the unprocessed message;
+- shutdown was already requested.
+
+A settlement that fails on the last attempt does not stop `Run`: the callback
+has completed, and the server does not redeliver the message. A missing consumer
+or stream stops `Run` with the lookup error. A callback error other than the
+cancellation caused by a failed renewal also stops `Run`.
 
 ## Replace a failed local run
 
@@ -158,8 +181,8 @@ failures that escape `Run`, after the failed run has joined. A replacement
 validates and attaches a new local subscription to the same durable. It does not reset progress or replay a callback directly.
 
 The [orders classifier](../cmd/orders/recovery.go) accepts only startup timeouts
-and inspects every independent cause. Processing, renewal, uncertain settlement
-and cleanup failures remain terminal under that policy. SDK connection recovery
+and inspects every independent cause. Processing, renewal, settlement
+and cleanup failures returned by `Run` remain terminal under that policy. SDK connection recovery
 is configured separately on the connection.
 
 The example deletes its temporary stream after completion because it owns that

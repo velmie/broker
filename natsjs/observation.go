@@ -64,7 +64,7 @@ type DeliveryInfo struct {
 // Observation separates processing intent from transport results. Cause retains
 // RetryAfter evidence even when Err is nil. Confirmed means a protocol response,
 // not exactly-once effects or an enforceable processing lease. Unknown may have
-// changed server state. Disposition is application-owned and must not be mutated.
+// changed server state and does not indicate that Run has failed. Disposition is application-owned and must not be mutated.
 type Observation struct {
 	Source      string
 	Metadata    nats.MsgMetadata

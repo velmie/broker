@@ -126,6 +126,9 @@ func (c *Consumer) Validate(requirements ...broker.Requirement) error {
 }
 
 // Run joins callbacks, renewal, shutdown observation and subscription cleanup.
+// A temporary acknowledgment or renewal failure is recorded through Observer
+// and leaves the delivery pending for redelivery. Repeated failures without an
+// outage end the run.
 // Cancellation requests the configured policy and is retained in the result.
 func (c *Consumer) Run(parent context.Context, handler broker.Handler) (result error) {
 	return c.run(parent, handler, false)
@@ -153,7 +156,7 @@ func (c *Consumer) run(parent context.Context, handler broker.Handler, service b
 	run := newConsumerRun(c, parent, service)
 	defer func() { result = run.finish(result) }()
 	// Capture before startup lookup so a reconnect during binding is checked.
-	pull := pullRecovery{
+	recovery := receiveRecovery{
 		reconnects: c.conn.Stats().Reconnects,
 	}
 	js, err := c.jetStream()
@@ -177,20 +180,23 @@ func (c *Consumer) run(parent context.Context, handler broker.Handler, service b
 		result = errors.Join(result, err)
 	}()
 	run.record(parent, Observation{Operation: OperationStartup, Outcome: OutcomeSucceeded})
-	return c.consume(parent, run, js, subscription, remote.MaxDeliver, requirements, handler, &pull)
+	return c.consume(parent, run, js, subscription, remote.MaxDeliver, requirements, handler, &recovery)
 }
 
 func (c *Consumer) consume(
 	parent context.Context, run *consumerRun, js nats.JetStreamContext, subscription *nats.Subscription,
-	maxDeliver int, required requirements, handler broker.Handler, pull *pullRecovery,
+	maxDeliver int, required requirements, handler broker.Handler, recovery *receiveRecovery,
 ) error {
 	for run.allowCallback() {
-		if !c.push {
-			if err, stopped := c.resumePull(parent, run, js, pull); err != nil {
+		if !c.push || recovery.recovering {
+			if err, stopped := c.resumeReceive(parent, run, js, recovery); err != nil {
 				if (!run.service && parent.Err() != nil) || (run.service && stopped) {
 					break
 				}
 				return c.fetchFailure(parent, run, err)
+			}
+			if recovery.unsettled == maxUnsettledRounds {
+				return recovery.failure
 			}
 		}
 		fetchDeadline := errors.New("fetch deadline")
@@ -199,7 +205,7 @@ func (c *Consumer) consume(
 		fetchStopped := stoppedOperation(parent, ctx, fetchErr, fetchDeadline)
 		cancel()
 		if fetchErr != nil {
-			stop, err := c.handleFetchError(parent, run, fetchErr, fetchStopped, pull)
+			stop, err := c.handleFetchError(parent, run, fetchErr, fetchStopped, recovery)
 			if err != nil {
 				return err
 			}
@@ -219,16 +225,24 @@ func (c *Consumer) consume(
 			if !run.allowCallback() {
 				break
 			}
-			if err := run.process(message, maxDeliver, required, handler); err != nil {
+			err, interrupted := run.process(message, maxDeliver, required, handler)
+			if err == nil {
+				recovery.unsettled = 0
+				continue
+			}
+			if !interrupted || parent.Err() != nil {
 				return err
 			}
+			// The delivery stays pending and the server sends it again.
+			recovery.recovering = true
+			recovery.failure = err
 		}
 	}
 	return nil
 }
 
 func (c *Consumer) handleFetchError(
-	parent context.Context, run *consumerRun, err error, stopped bool, pull *pullRecovery,
+	parent context.Context, run *consumerRun, err error, stopped bool, recovery *receiveRecovery,
 ) (bool, error) {
 	if (!run.service && parent.Err() != nil) || (run.service && stopped) {
 		return true, nil
@@ -250,7 +264,7 @@ func (c *Consumer) handleFetchError(
 		return false, c.fetchFailure(parent, run, err)
 	}
 	if !c.push {
-		if stopErr := c.pullConnectionError(); stopErr != nil {
+		if stopErr := c.connectionError(); stopErr != nil {
 			return false, c.fetchFailure(parent, run, errors.Join(err, stopErr))
 		}
 		if retryableFetchError(err) {
@@ -262,7 +276,7 @@ func (c *Consumer) handleFetchError(
 					Err:       c.failure(OperationFetch, err),
 				},
 			)
-			pull.recovering = true
+			recovery.recovering = true
 			return waitForFetchRetry(parent) != nil, nil
 		}
 	}
@@ -282,8 +296,8 @@ func (c *Consumer) failure(operation string, err error) error {
 	return operationFailure(c.source(), operation, err)
 }
 
-// pullConnectionError reports terminal connection states during a pull.
-func (c *Consumer) pullConnectionError() error {
+// connectionError reports connection states that cannot recover.
+func (c *Consumer) connectionError() error {
 	switch c.conn.Status() {
 	case nats.CLOSED:
 		return nats.ErrConnectionClosed

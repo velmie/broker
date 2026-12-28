@@ -187,6 +187,17 @@ receive interruptions. Observers can distinguish `OutcomeInterrupted` attempts
 from terminal fetch failures. Other errors still require an application-owned
 recovery decision. See [pull receive recovery](../natsjs/docs/consumers.md#recover-pull-receives).
 
+## NATS settlement recovery
+
+In `natsjs/v4` v4.1.0, a temporary settlement or renewal failure no longer
+ends `Run` or `RunService`. Applications can remove wrappers that restart a run
+solely for these failures. Failures that repeat without an outage still end the
+run. To alert on each failure, record settlement and renewal observations with
+`OutcomeUnknown`. See
+[settlement and renewal recovery](../natsjs/docs/consumers.md#recover-settlement-and-renewal).
+`Run` also repeats a recovery lookup while JetStream reports that it is
+temporarily unavailable.
+
 ## Retained idempotency records
 
 The earlier idempotency API used `Event.Topic()` in both the key and default

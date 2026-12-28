@@ -51,6 +51,8 @@ type renewal struct {
 	stop     chan struct{}
 	done     chan struct{}
 	err      error
+	// interrupted marks err as recoverable by redelivery.
+	interrupted bool
 }
 
 func newConsumerRun(consumer *Consumer, parent context.Context, service bool) *consumerRun {
@@ -159,12 +161,15 @@ func (r *consumerRun) finish(result error) error {
 	return errors.Join(append([]error{result}, r.observationErrors...)...)
 }
 
-func (r *consumerRun) process(message *nats.Msg, maxDeliver int, required requirements, handler broker.Handler) error {
+// process reports whether redelivery can recover from the returned error.
+func (r *consumerRun) process(
+	message *nats.Msg, maxDeliver int, required requirements, handler broker.Handler,
+) (err error, interrupted bool) {
 	delivery, err := detach(message, r.consumer.source())
 	if err != nil {
 		err = r.consumer.failure("metadata", err)
 		r.record(r.work, Observation{Operation: OperationProcess, Outcome: OutcomeFailed, Err: err})
-		return err
+		return err, false
 	}
 	base, cancel := context.WithCancelCause(r.work)
 	defer cancel(context.Canceled)
@@ -210,19 +215,19 @@ func (r *consumerRun) process(message *nats.Msg, maxDeliver int, required requir
 				Err:         context.Cause(ctx),
 			},
 		)
-		return nil
+		return nil, false
 	}
 	if processingErr != nil {
 		r.record(ctx, Observation{Metadata: delivery.metadata, Operation: terminalName(result), Outcome: OutcomeSuppressed,
 			Disposition: result, Cause: cause, Err: processingErr})
-		return r.consumer.failure("delivery", processingErr)
+		return r.consumer.failure("delivery", processingErr), renew.recoverable(callbackErr, delivery.metadata.NumDelivered, maxDeliver)
 	}
 	operation, err := r.validateResult(result, delivery, maxDeliver, required)
 	if err != nil {
 		err = r.consumer.failure(OperationDisposition, err)
 		r.record(ctx, Observation{Metadata: delivery.metadata, Operation: operation, Outcome: OutcomeSuppressed,
 			Disposition: result, Cause: cause, Err: err})
-		return err
+		return err, false
 	}
 	// Admission is the linearization point. Forced shutdown after this lock is
 	// released cannot cancel or reverse the admitted bounded operation.
@@ -235,11 +240,40 @@ func (r *consumerRun) process(message *nats.Msg, maxDeliver int, required requir
 		r.record(ctx, Observation{Metadata: delivery.metadata, Operation: operation, Outcome: OutcomeSuppressed,
 			Disposition: result, Cause: cause, Err: err})
 		if stopped {
-			return nil
+			return nil, false
 		}
-		return r.consumer.failure("terminal admission", err)
+		return r.consumer.failure("terminal admission", err), false
 	}
 	return r.settle(ctx, message, delivery, result, operation)
+}
+
+// recoverable reports whether redelivery can repeat the processing that a
+// failed renewal canceled. The server does not redeliver after the last attempt.
+func (w *renewal) recoverable(callbackErr error, delivered uint64, maxDeliver int) bool {
+	if w == nil || !w.interrupted || (maxDeliver > 0 && delivered >= uint64(maxDeliver)) {
+		return false
+	}
+	return callbackErr == nil || causedByRenewal(callbackErr, w.err)
+}
+
+// causedByRenewal reports whether every cause of a callback error is the
+// cancellation that followed a failed renewal.
+func causedByRenewal(err, renewalErr error) bool {
+	if err == renewalErr {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !causedByRenewal(cause, renewalErr) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return causedByRenewal(cause, renewalErr)
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 func (r *consumerRun) processingResult(ctx context.Context, callbackErr, renewalErr error, cooperative bool) (error, bool) {
@@ -295,6 +329,7 @@ func (r *consumerRun) startRenewal(
 				status = OutcomeCanceled
 				err = context.Cause(r.work)
 			}
+			err, interrupted := r.consumer.replyFailure(message, err)
 			err = r.consumer.failure("renew", err)
 			r.record(ctx, Observation{Metadata: delivery.metadata, Operation: OperationRenew, Outcome: status,
 				Duration: time.Since(started), Err: err})
@@ -304,6 +339,7 @@ func (r *consumerRun) startRenewal(
 			if err != nil {
 				cancel(err)
 				worker.err = err
+				worker.interrupted = interrupted
 				return
 			}
 		}
@@ -357,15 +393,15 @@ func (r *consumerRun) validateResult(
 	}
 }
 
+// settle reports whether redelivery can recover from the returned error.
 func (r *consumerRun) settle(
 	ctx context.Context, message *nats.Msg, delivery *delivery, result broker.Disposition, operation string,
-) error {
+) (err error, interrupted bool) {
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.consumer.config.OperationTimeout)
 	defer cancel()
 	cause := dispositionCause(result)
 	r.record(ctx, Observation{Metadata: delivery.metadata, Operation: operation, Outcome: OutcomeStarted, Disposition: result, Cause: cause})
 	started := time.Now()
-	var err error
 	switch value := result.(type) {
 	case broker.Handled:
 		err = message.AckSync(nats.Context(bounded))
@@ -377,11 +413,12 @@ func (r *consumerRun) settle(
 	status := OutcomeConfirmed
 	if err != nil {
 		status = OutcomeUnknown
+		err, interrupted = r.consumer.replyFailure(message, err)
 		err = r.consumer.failure(operation, errors.Join(err, cause))
 	}
 	r.record(ctx, Observation{Metadata: delivery.metadata, Operation: operation, Outcome: status,
 		Duration: time.Since(started), Disposition: result, Cause: cause, Err: err})
-	return err
+	return err, interrupted
 }
 
 //nolint:gocritic // Pass detached observation metadata by value to the hook.

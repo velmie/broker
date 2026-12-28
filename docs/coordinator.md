@@ -76,6 +76,7 @@ the consumer returns. Close borrowed clients and flush telemetry afterward.
 | Grace period expires | An error matching the adapter's grace-expiry cause |
 | Callback, startup, renewal, settlement, cleanup or observer fails independently | An error retaining its original causes |
 | Receive fails | An error retaining its causes, except an SQS receive error matching an already requested stop |
+| Temporary NATS receive, settlement or renewal failure before the stop | The run continues; [redelivery](../natsjs/docs/consumers.md#recover-settlement-and-renewal) recovers the message |
 | One registration fails while peers stop cleanly | The failed registration's error |
 
 An independent operation timeout remains a failure, even when the parent stops.
