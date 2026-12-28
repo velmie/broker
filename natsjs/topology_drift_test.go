@@ -71,6 +71,26 @@ func TestDurableConsumerDriftRejected(t *testing.T) {
 			field:  "subjects",
 			change: func(c *jetstream.ConsumerConfig) { c.FilterSubject = "orders.other" },
 		},
+		{
+			field:  "ack_policy",
+			change: func(c *jetstream.ConsumerConfig) { c.AckPolicy = jetstream.AckNonePolicy },
+		},
+		{
+			field:  "backoff",
+			change: func(c *jetstream.ConsumerConfig) { c.BackOff = []time.Duration{time.Second} },
+		},
+		{
+			field:  "headers_only",
+			change: func(c *jetstream.ConsumerConfig) { c.HeadersOnly = true },
+		},
+		{
+			field:  "memory_storage",
+			change: func(c *jetstream.ConsumerConfig) { c.MemoryStorage = true },
+		},
+		{
+			field:  "inactive_threshold",
+			change: func(c *jetstream.ConsumerConfig) { c.InactiveThreshold = time.Minute },
+		},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			actual := base
@@ -116,6 +136,30 @@ func TestStreamRetentionDriftRejected(t *testing.T) {
 			{
 				field:  "max_message_bytes",
 				change: func(c *jetstream.StreamConfig) { c.MaxMsgSize = 50 },
+			},
+			{
+				field:  "retention",
+				change: func(c *jetstream.StreamConfig) { c.Retention = jetstream.InterestPolicy },
+			},
+			{
+				field:  "storage",
+				change: func(c *jetstream.StreamConfig) { c.Storage = jetstream.MemoryStorage },
+			},
+			{
+				field:  "allow_msg_ttl",
+				change: func(c *jetstream.StreamConfig) { c.AllowMsgTTL = true },
+			},
+			{
+				field:  "no_ack",
+				change: func(c *jetstream.StreamConfig) { c.NoAck = true },
+			},
+			{
+				field:  "sealed",
+				change: func(c *jetstream.StreamConfig) { c.Sealed = true },
+			},
+			{
+				field:  "mirror",
+				change: func(c *jetstream.StreamConfig) { c.Mirror = &jetstream.StreamSource{Name: "SOURCE"} },
 			},
 		} {
 			t.Run(retention.String()+"/"+tc.field, func(t *testing.T) {
@@ -236,6 +280,53 @@ func TestDurableConsumerEquivalentNativeFilters(t *testing.T) {
 			}
 			if !slices.Equal(cfg.Subjects, tc.expected) || !slices.Equal(actual.FilterSubjects, tc.multiple) {
 				t.Fatal("verification changed input order")
+			}
+		})
+	}
+}
+
+func TestWorkQueueStreamSubjectAndDuplicateWindowDriftRejected(t *testing.T) {
+	for _, tc := range []struct {
+		change func(*jetstream.StreamConfig)
+		want   string
+	}{
+		{
+			change: func(c *jetstream.StreamConfig) { c.Subjects = []string{"other.>"} },
+			want:   "incompatible subject: have [other.>], want [orders.>]",
+		},
+		{
+			change: func(c *jetstream.StreamConfig) { c.Duplicates = time.Second },
+			want:   "incompatible duplicate_window: have 1s, want 1m0s",
+		},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			actual := jetstream.StreamConfig{
+				Name:       "ORDERS",
+				Subjects:   []string{"orders.>"},
+				Retention:  jetstream.WorkQueuePolicy,
+				Storage:    jetstream.FileStorage,
+				Discard:    jetstream.DiscardNew,
+				MaxMsgSize: -1,
+				Duplicates: time.Minute,
+			}
+			tc.change(&actual)
+			js := &staticTopology{
+				stream: &staticStream{
+					info: jetstream.StreamInfo{
+						Config: actual,
+					},
+				},
+			}
+			err := natsjs.EnsureWorkQueueStream(context.Background(), js, natsjs.WorkQueueStreamConfig{
+				Name:            "ORDERS",
+				Subject:         "orders.>",
+				MaxMessageBytes: 100,
+				DuplicateWindow: time.Minute,
+				MaxMessages:     10,
+				MaxBytes:        1000,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("missing drift and values: %v", err)
 			}
 		})
 	}

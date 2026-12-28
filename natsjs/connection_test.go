@@ -28,6 +28,40 @@ func TestConnectionConfigValidation(t *testing.T) {
 	if err := base.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		name   string
+		change func(*natsjs.ConnectionConfig)
+	}{
+		{
+			name:   "IPv6 loopback without TLS",
+			change: func(c *natsjs.ConnectionConfig) { c.URL = "nats://[::1]:4222" },
+		},
+		{
+			name:   "loopback TLS without credentials",
+			change: func(c *natsjs.ConnectionConfig) { c.TLSMode = "verify" },
+		},
+		{
+			name: "remote TLS with credentials",
+			change: func(c *natsjs.ConnectionConfig) {
+				c.URL = "nats://example.com:4222"
+				c.Username = "a"
+				c.Password = "b"
+				c.TLSMode = "verify"
+			},
+		},
+		{
+			name:   "unlimited reconnects",
+			change: func(c *natsjs.ConnectionConfig) { c.MaxReconnects = -1 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.change(&cfg)
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 	badPort := base
 	badPort.URL = "nats://127.0.0.1:invalid"
 	var urlField *broker.FieldError
@@ -68,6 +102,46 @@ func TestConnectionConfigValidation(t *testing.T) {
 			change: func(c *natsjs.ConnectionConfig) { c.InboxPrefix = "_INBOX.*" },
 			field:  "inbox_prefix",
 		},
+		{
+			name:   "hostname without TLS",
+			change: func(c *natsjs.ConnectionConfig) { c.URL = "nats://localhost:4222" },
+			field:  "tls_mode",
+		},
+		{
+			name:   "unknown TLS mode",
+			change: func(c *natsjs.ConnectionConfig) { c.TLSMode = "skip" },
+			field:  "tls_mode",
+		},
+		{
+			name:   "password without username",
+			change: func(c *natsjs.ConnectionConfig) { c.Password = "b" },
+			field:  "username",
+		},
+		{
+			name:   "username without password",
+			change: func(c *natsjs.ConnectionConfig) { c.Username = "a" },
+			field:  "password",
+		},
+		{
+			name:   "CA file without TLS",
+			change: func(c *natsjs.ConnectionConfig) { c.TLSCAFile = "ca.pem" },
+			field:  "tls_ca_file",
+		},
+		{
+			name:   "server name without TLS",
+			change: func(c *natsjs.ConnectionConfig) { c.TLSServerName = "nats.test" },
+			field:  "tls_server_name",
+		},
+		{
+			name:   "zero reconnect wait",
+			change: func(c *natsjs.ConnectionConfig) { c.ReconnectWait = 0 },
+			field:  "reconnect_wait",
+		},
+		{
+			name:   "negative reconnects",
+			change: func(c *natsjs.ConnectionConfig) { c.MaxReconnects = -2 },
+			field:  "max_reconnects",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
@@ -84,6 +158,48 @@ func TestConnectionConfigValidation(t *testing.T) {
 				}
 			}
 			t.Fatalf("missing %s: %v", tc.field, err)
+		})
+	}
+}
+
+func TestConnectionConfigURLRules(t *testing.T) {
+	const (
+		character = "expected a single NATS endpoint without credentials, query or fragment"
+		form      = "expected nats://host:port"
+		port      = "expected host and port in range 1 to 65535"
+	)
+	for _, tc := range []struct {
+		name string
+		url  string
+		rule string
+	}{
+		{"scheme", "tls://127.0.0.1:4222", form},
+		{"path", "nats://127.0.0.1:4222/", form},
+		{"query", "nats://127.0.0.1:4222?", character},
+		{"fragment", "nats://127.0.0.1:4222#secret", character},
+		{"list", "nats://127.0.0.1:4222,nats://127.0.0.1:4223", character},
+		{"port range", "nats://127.0.0.1:70000", port},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := natsjs.ConnectionConfig{
+				URL:            tc.url,
+				TLSMode:        "disabled",
+				ConnectTimeout: time.Second,
+				ReconnectWait:  time.Second,
+				InboxPrefix:    "_INBOX",
+			}
+			err := cfg.Validate()
+			var field *broker.FieldError
+			if !errors.As(err, &field) || field.Field != "url" {
+				t.Fatalf("url not identified: %v", err)
+			}
+			if cause := errors.Unwrap(field.Cause); cause == nil || cause.Error() != tc.rule {
+				t.Fatalf("rule: %v, want %q", cause, tc.rule)
+			}
+			_, value, _ := strings.Cut(tc.url, "://")
+			if strings.Contains(err.Error(), value) || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("error repeats the value: %v", err)
+			}
 		})
 	}
 }
