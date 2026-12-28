@@ -49,8 +49,9 @@ type Observer struct {
 	// only after admission and add their own finite operation deadline.
 	Begin func(context.Context, DeliveryInfo) context.Context
 	// Record receives original errors, including NATS server and SDK diagnostics.
-	// Callbacks can record these unchanged. Observation fields do not include
-	// message bodies, headers, credentials or raw ACK subjects.
+	// Callbacks can record these unchanged. The adapter does not add message
+	// bodies, headers, credentials or raw ACK subjects to Observation fields. The
+	// text of an original error can name subjects, including an ACK subject.
 	Record func(context.Context, Observation)
 }
 
