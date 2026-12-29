@@ -3,9 +3,6 @@ package natsjs
 import (
 	"context"
 	"errors"
-	"net"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -17,29 +14,19 @@ const (
 	maxWaitingErrorText     = "nats: Exceeded MaxWaiting"
 )
 
-// maxUnsettledRounds bounds consecutive failures to settle or renew deliveries
-// while the connection and the consumer lookup keep working.
-const maxUnsettledRounds = 4
-
 type receiveRecovery struct {
 	recovering bool
 	reconnects uint64
-	// failure is the last failed settlement or renewal that no confirmed
-	// settlement or lookup has followed yet.
-	failure   error
-	unsettled int
 }
 
 // resumeReceive verifies the consumer after an interruption before receiving again.
 func (c *Consumer) resumeReceive(
 	parent context.Context, run *consumerRun, js nats.JetStreamContext, state *receiveRecovery,
 ) (error, bool) {
-	if state.failure != nil {
-		if err := waitForFetchRetry(parent); err != nil {
-			return err, true
-		}
+	// Push subscriptions follow SDK reconnects unless a reply was interrupted.
+	if c.push && !state.recovering {
+		return nil, false
 	}
-	outage := false
 	for {
 		switch c.conn.Status() {
 		case nats.CLOSED:
@@ -48,7 +35,7 @@ func (c *Consumer) resumeReceive(
 			return nats.ErrConnectionDraining, false
 		case nats.CONNECTED:
 		default:
-			state.recovering, outage = true, true
+			state.recovering = true
 			if err := waitForFetchRetry(parent); err != nil {
 				return err, true
 			}
@@ -56,14 +43,15 @@ func (c *Consumer) resumeReceive(
 		}
 		current := c.conn.Stats().Reconnects
 		if current != state.reconnects {
-			state.recovering, outage = true, true
+			state.recovering = true
 		}
 		if !state.recovering {
 			return nil, false
 		}
 		err, stopped := c.probeConsumer(parent, js)
 		if err == nil {
-			state.recovered(current, outage)
+			state.recovering = false
+			state.reconnects = current
 			return nil, false
 		}
 		// A forced reconnect ends active requests with this error.
@@ -71,7 +59,6 @@ func (c *Consumer) resumeReceive(
 		if parent.Err() != nil || (!reconnected && !retryableLookupError(err)) {
 			return err, stopped
 		}
-		outage = true
 		run.record(parent, Observation{
 			Operation: OperationFetch,
 			Outcome:   OutcomeInterrupted,
@@ -81,22 +68,6 @@ func (c *Consumer) resumeReceive(
 			return err, true
 		}
 	}
-}
-
-// recovered records a successful lookup. A failed settlement or renewal counts
-// toward the limit only when no outage explains it. At the limit it is kept as
-// the result of the run.
-func (s *receiveRecovery) recovered(reconnects uint64, outage bool) {
-	if outage {
-		s.unsettled = 0
-	} else if s.failure != nil {
-		s.unsettled++
-	}
-	if s.unsettled < maxUnsettledRounds {
-		s.failure = nil
-	}
-	s.recovering = false
-	s.reconnects = reconnects
 }
 
 // probeConsumer looks up the bound consumer with a bounded operation time.
@@ -126,31 +97,14 @@ func retryableFetchError(err error) bool {
 		err.Error() == maxWaitingErrorText
 }
 
-// replyFailure adds a reported permission violation to a failed acknowledgment
-// or renewal and reports whether redelivery can recover from the failure.
-func (c *Consumer) replyFailure(message *nats.Msg, err error) (error, bool) {
-	if err == nil {
-		return nil, false
-	}
-	// The server reports a denied publication on the connection. The request
-	// itself only times out.
-	if denied := c.conn.LastError(); errors.Is(denied, nats.ErrPermissionViolation) &&
-		strings.Contains(denied.Error(), strconv.Quote(message.Reply)) {
-		return errors.Join(err, denied), false
-	}
-	return err, c.connectionError() == nil && temporaryReplyError(err)
-}
-
-// temporaryReplyError identifies failed acknowledgment requests that do not
-// describe a permanent condition. Missing responders may also mean a deleted
-// consumer, which the lookup before the next receive detects.
-func temporaryReplyError(err error) bool {
-	var network net.Error
-	return errors.As(err, &network) || // Includes context.DeadlineExceeded.
+// Only the request's own error describes its outcome. Asynchronous permission
+// errors belong to the owner of the shared connection.
+func (c *Consumer) interruptedReply(err error) bool {
+	return (errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, nats.ErrTimeout) ||
 		errors.Is(err, nats.ErrNoResponders) ||
 		errors.Is(err, nats.ErrReconnectBufExceeded) ||
-		// A forced reconnect ends active requests with this error.
-		errors.Is(err, nats.ErrConnectionClosed)
+		errors.Is(err, nats.ErrConnectionClosed)) && c.connectionError() == nil
 }
 
 // waitForFetchRetry delays a retry unless the caller cancels.

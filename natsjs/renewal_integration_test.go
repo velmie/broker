@@ -110,7 +110,7 @@ func TestRenewalFailureCancelsWorkAndSuppressesAllResults(t *testing.T) {
 				<-work.Done()
 				canceled <- context.Cause(work)
 				if disposition.name == "handled" {
-					return disposition.value, callbackCause
+					return disposition.value, errors.Join(work.Err(), callbackCause)
 				}
 				return disposition.value, nil
 			}, broker.WithKeepAlive(20*time.Millisecond), broker.WithRequirements(broker.RedeliveryRequirement{}, natsjs.TerminationRequirement{}))

@@ -28,7 +28,17 @@ type linkDialer struct {
 
 type link struct {
 	net.Conn
-	discard atomic.Bool
+	discard    atomic.Bool
+	holdRead   atomic.Bool
+	resumeRead chan struct{}
+}
+
+func (l *link) Read(data []byte) (int, error) {
+	n, err := l.Conn.Read(data)
+	if n > 0 && l.holdRead.Swap(false) {
+		<-l.resumeRead
+	}
+	return n, err
 }
 
 func (l *link) Write(data []byte) (int, error) {
@@ -49,7 +59,8 @@ func (d *linkDialer) Dial(network, address string) (net.Conn, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.current = &link{
-		Conn: conn,
+		Conn:       conn,
+		resumeRead: make(chan struct{}),
 	}
 	return d.current, nil
 }
@@ -351,20 +362,65 @@ func TestRunServiceContinuesAfterInterruptedRenewal(t *testing.T) {
 	run.assertSettled(t, 1)
 }
 
+func TestRunServiceRetainsIndependentDeliveryCancellationDuringRenewal(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	independent := errors.New("delivery context expired")
+	var cancelDelivery context.CancelCauseFunc
+	run.config.Observer.Begin = func(ctx context.Context, _ natsjs.DeliveryInfo) context.Context {
+		var delivery context.Context
+		delivery, cancelDelivery = context.WithCancelCause(ctx)
+		return delivery
+	}
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		if event.Operation == natsjs.OperationRenew && event.Outcome == natsjs.OutcomeUnknown {
+			// The derived context stops before the renewal can cancel its parent.
+			cancelDelivery(independent)
+			run.dialer.link().discard.Store(false)
+		}
+	}
+	calls := 0
+	handler := broker.NewHandler(
+		func(ctx context.Context, _ broker.Delivery) (broker.Disposition, error) {
+			calls++
+			if calls > 1 {
+				return nil, errors.New("unexpected redelivery")
+			}
+			run.dialer.link().discard.Store(true)
+			<-ctx.Done()
+			return broker.Handled{}, nil
+		},
+		broker.WithKeepAlive(50*time.Millisecond),
+	)
+	run.publish(t, "order")
+	_, result := run.start(t, false, handler)
+	err := receive(t, result)
+	if calls != 1 || !errors.Is(err, independent) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want independent cancellation and renewal timeout on the first attempt, calls=%d, result=%v", calls, err)
+	}
+}
+
 func TestRunServiceStopsOnCancellationBeforeRenewalFailure(t *testing.T) {
 	run := newInterruptedRun(t, false)
-	renewing := make(chan struct{}, 10)
-	returned := make(chan struct{}, 10)
+	failed := make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	var returning atomic.Bool
+	run.config.Observer.Begin = func(ctx context.Context, _ natsjs.DeliveryInfo) context.Context {
+		return &renewalRaceContext{
+			Context:   ctx,
+			returning: &returning,
+			release:   release,
+		}
+	}
 	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
 		switch {
-		case event.Operation == natsjs.OperationRenew && event.Outcome == natsjs.OutcomeStarted:
-			// Hold the admitted renewal until the callback has returned.
-			renewing <- struct{}{}
-			<-returned
-		case event.Operation == natsjs.OperationProcess && event.Outcome == natsjs.OutcomeFailed:
-			returned <- struct{}{}
 		case event.Operation == natsjs.OperationRenew && event.Outcome == natsjs.OutcomeUnknown:
 			run.dialer.link().discard.Store(false)
+			close(failed)
+			<-resume
+		case event.Operation == natsjs.OperationProcess && event.Outcome == natsjs.OutcomeFailed:
+			release()
 		}
 	}
 	var calls atomic.Int32
@@ -375,9 +431,10 @@ func TestRunServiceStopsOnCancellationBeforeRenewalFailure(t *testing.T) {
 			return nil
 		}
 		run.dialer.link().discard.Store(true)
-		<-renewing
+		<-failed
 		own, cancel := context.WithCancel(ctx)
 		cancel()
+		returning.Store(true)
 		return own.Err()
 	}, broker.WithKeepAlive(50*time.Millisecond))
 	run.publish(t, `{}`)
@@ -452,8 +509,8 @@ func TestRunServiceStopsWhenConnectionClosesDuringLookup(t *testing.T) {
 	})
 	run.publish(t, "order")
 	_, result := run.start(t, false, handler)
-	if err := receive(t, result); !errors.Is(err, nats.ErrConnectionClosed) {
-		t.Fatalf("result: %v, want %v", err, nats.ErrConnectionClosed)
+	if err := receive(t, result); !errors.Is(err, nats.ErrConnectionClosed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the ACK timeout and the closed connection, got %v", err)
 	}
 	for _, want := range []string{natsjs.OutcomeSucceeded, natsjs.OutcomeFailed} {
 		if got := receive(t, fetches); got != want {
@@ -532,13 +589,21 @@ func TestRunServiceStopsOnPermanentSettlementFailure(t *testing.T) {
 	}
 }
 
-func TestRunServiceStopsOnDeniedAcknowledgment(t *testing.T) {
+func TestRunServiceReportsDeniedRepliesOnConnection(t *testing.T) {
 	url := startConfiguredServer(t, restrictedServer)
 	for _, operation := range []string{natsjs.OperationAck, natsjs.OperationRenew} {
 		t.Run(operation, func(t *testing.T) {
-			nc := connectConfigured(t, url, "worker")
+			denied := make(chan error, 4)
+			nc := connectConfigured(
+				t,
+				url,
+				"worker",
+				nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+					denied <- err
+				}),
+			)
 			js, config := provisionTopology(t, nc, nats.MemoryStorage, &nats.ConsumerConfig{
-				AckWait: testTimeout,
+				AckWait: 500 * time.Millisecond,
 			})
 			config.OperationTimeout = 300 * time.Millisecond
 			var options []broker.HandlerOption
@@ -552,8 +617,13 @@ func TestRunServiceStopsOnDeniedAcknowledgment(t *testing.T) {
 				return broker.Handled{}, nil
 			}, options...)
 			err := receive(t, startServiceConsumer(t, nc, js, config, t.Context(), handler))
-			if !errors.Is(err, nats.ErrPermissionViolation) || !errors.Is(err, context.DeadlineExceeded) {
+			if !failedOperation(err, operation) || errors.Is(err, nats.ErrPermissionViolation) || !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("denied %s: %v", operation, err)
+			}
+			for range 2 {
+				if cause := receive(t, denied); !errors.Is(cause, nats.ErrPermissionViolation) {
+					t.Fatalf("want asynchronous permission violation, got %T", cause)
+				}
 			}
 		})
 	}
@@ -607,12 +677,11 @@ func TestRunServiceStopsOnDeniedAcknowledgmentsOfSharedConnection(t *testing.T) 
 				func(context.Context, broker.Delivery) (broker.Disposition, error) { return broker.Handled{}, nil },
 			))
 		}()
-		// The second refusal replaces the last error of the shared connection
-		// while the first consumer still waits for its response.
+		// Overlap both requests on the borrowed connection.
 		receive(t, first)
 	}
 	for range 2 {
-		if err = receive(t, results); !failedOperation(err, natsjs.OperationAck) {
+		if err = receive(t, results); !failedOperation(err, natsjs.OperationAck) || errors.Is(err, nats.ErrPermissionViolation) {
 			t.Fatalf("denied acknowledgment: %v", err)
 		}
 	}
@@ -620,7 +689,16 @@ func TestRunServiceStopsOnDeniedAcknowledgmentsOfSharedConnection(t *testing.T) 
 
 func TestRunServiceIgnoresOtherPermissionViolations(t *testing.T) {
 	dialer := &linkDialer{}
-	nc := connectConfigured(t, startConfiguredServer(t, restrictedServer), "publisher", nats.SetCustomDialer(dialer))
+	denied := make(chan error, 1)
+	nc := connectConfigured(
+		t,
+		startConfiguredServer(t, restrictedServer),
+		"publisher",
+		nats.SetCustomDialer(dialer),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			denied <- err
+		}),
+	)
 	js, config := provisionTopology(t, nc, nats.MemoryStorage, &nats.ConsumerConfig{
 		AckWait: 500 * time.Millisecond,
 	})
@@ -628,7 +706,9 @@ func TestRunServiceIgnoresOtherPermissionViolations(t *testing.T) {
 	if err := nc.Publish("restricted.orders", nil); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, func() bool { return errors.Is(nc.LastError(), nats.ErrPermissionViolation) })
+	if err := receive(t, denied); !errors.Is(err, nats.ErrPermissionViolation) {
+		t.Fatalf("want unrelated permission violation, got %T", err)
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
@@ -667,18 +747,18 @@ func TestRunStopsOnUnroutedAcknowledgments(t *testing.T) {
 			name:       "run settlement",
 			maxDeliver: -1,
 			operation:  natsjs.OperationAck,
-			messages:   5,
-			calls:      4,
-			pauses:     4,
+			messages:   3,
+			calls:      2,
+			pauses:     1,
 		},
 		{
 			name:       "service settlement",
 			service:    true,
 			maxDeliver: -1,
 			operation:  natsjs.OperationAck,
-			messages:   5,
-			calls:      4,
-			pauses:     4,
+			messages:   3,
+			calls:      2,
+			pauses:     1,
 		},
 		{
 			name:       "service renewal",
@@ -686,19 +766,18 @@ func TestRunStopsOnUnroutedAcknowledgments(t *testing.T) {
 			keepAlive:  true,
 			maxDeliver: -1,
 			operation:  natsjs.OperationRenew,
-			messages:   5,
-			calls:      4,
-			pauses:     4,
+			messages:   3,
+			calls:      2,
+			pauses:     1,
 		},
 		{
 			name:       "service renewal of the last attempt",
 			service:    true,
 			keepAlive:  true,
-			maxDeliver: 2,
+			maxDeliver: 1,
 			operation:  natsjs.OperationRenew,
 			messages:   1,
-			calls:      2,
-			pauses:     1,
+			calls:      1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -745,149 +824,278 @@ func TestRunStopsOnUnroutedAcknowledgments(t *testing.T) {
 	}
 }
 
-func TestRunServiceSurvivesSeparateInterruptions(t *testing.T) {
-	const interruptions = 5
-	for _, tc := range []struct {
-		name     string
-		messages int
-		// interrupted reports whether to fail the settlement of an attempt.
-		interrupted func(attempt uint64) bool
-		interrupt   func(*testing.T, *interruptedRun, uint64)
-		// lookup also fails the first lookup after each failure.
-		lookup bool
-	}{
-		{
-			name:        "outage before each failure",
-			messages:    1,
-			interrupted: func(attempt uint64) bool { return attempt <= interruptions },
-			interrupt:   func(t *testing.T, r *interruptedRun, _ uint64) { r.dialer.cut(t, r.nc) },
-		},
-		{
-			name:        "outage at the fourth failure",
-			messages:    1,
-			interrupted: func(attempt uint64) bool { return attempt <= interruptions },
-			interrupt: func(t *testing.T, r *interruptedRun, attempt uint64) {
-				if attempt == 4 {
-					r.dialer.cut(t, r.nc)
-					return
-				}
-				r.dialer.link().discard.Store(true)
-			},
-		},
-		{
-			name:        "failed lookup after each failure",
-			messages:    1,
-			interrupted: func(attempt uint64) bool { return attempt <= interruptions },
-			interrupt:   func(_ *testing.T, r *interruptedRun, _ uint64) { r.dialer.link().discard.Store(true) },
-			lookup:      true,
-		},
-		{
-			name:        "confirmation after each failure",
-			messages:    interruptions,
-			interrupted: func(attempt uint64) bool { return attempt == 1 },
-			interrupt:   func(_ *testing.T, r *interruptedRun, _ uint64) { r.dialer.link().discard.Store(true) },
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			run := newInterruptedRun(t, false, nats.ReconnectBufSize(-1))
-			run.update(t, func(c *nats.ConsumerConfig) { c.AckWait = 200 * time.Millisecond })
-			unknown := make(chan struct{}, 2*interruptions)
-			confirmed := make(chan struct{}, interruptions)
+func TestRunServiceResetsAfterConfirmedSettlement(t *testing.T) {
+	for _, disposition := range terminalResults() {
+		t.Run(disposition.name, func(t *testing.T) {
+			run := newInterruptedRun(t, false)
+			run.config.OperationTimeout = 150 * time.Millisecond
+			run.update(t, func(c *nats.ConsumerConfig) {
+				c.MaxAckPending = 6
+				c.AckWait = time.Minute
+			})
+			run.publish(t, "lost", "confirmed", "lost", "lost", "unexpected", "unexpected")
+			var unknown []error
 			run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
-				switch {
-				case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeConfirmed:
-					confirmed <- struct{}{}
-				case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
-					unknown <- struct{}{}
-					if tc.lookup {
-						return
+				if isTerminal(event.Operation) && event.Outcome == natsjs.OutcomeUnknown {
+					run.dialer.link().discard.Store(false)
+					unknown = append(unknown, event.Err)
+				}
+			}
+			handler := broker.NewHandler(
+				func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
+					if string(delivery.Message().Body) == "confirmed" {
+						return disposition.value, nil
 					}
-					run.dialer.link().discard.Store(false)
-					run.dialer.restore()
-				case event.Operation == natsjs.OperationFetch && event.Outcome == natsjs.OutcomeInterrupted:
-					run.dialer.link().discard.Store(false)
-				}
-			}
-			handler := broker.NewHandler(func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
-				if tc.interrupted(attempt(delivery)) {
-					tc.interrupt(t, run, attempt(delivery))
-				}
-				return broker.Handled{}, nil
-			}, broker.WithRequirements(broker.AttemptsRequirement{}))
-			for range tc.messages {
-				run.publish(t, "order")
-			}
-			stop, result := run.start(t, false, handler)
-			for range interruptions {
-				receive(t, unknown)
-			}
-			for range tc.messages {
-				receive(t, confirmed)
-			}
-			stop()
-			if err := receive(t, result); err != nil || len(unknown) != 0 {
-				t.Fatalf("result=%v extra interruptions=%d", err, len(unknown))
+					run.dialer.link().discard.Store(true)
+					return broker.Handled{}, nil
+				},
+				broker.WithRequirements(broker.RedeliveryRequirement{}, natsjs.TerminationRequirement{}),
+			)
+			_, result := run.start(t, false, handler)
+			err := receive(t, result)
+			if len(unknown) != 3 || errors.Is(err, unknown[0]) || !errors.Is(err, unknown[1]) || !errors.Is(err, unknown[2]) {
+				t.Fatalf("want only the two failures after confirmation, observed %d failures, result %v", len(unknown), err)
 			}
 		})
 	}
 }
 
-func TestRunServiceCountsFailuresAfterConfirmation(t *testing.T) {
+func TestRunServiceKeepsUnconfirmedSettlementAcrossReceiveRecovery(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	run.update(t, func(c *nats.ConsumerConfig) {
+		c.MaxAckPending = 3
+		c.AckWait = time.Minute
+	})
+	run.publish(t, "first", "second", "unexpected")
+	var unknown []error
+	var interrupted bool
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+			unknown = append(unknown, event.Err)
+			// Lose the first lookup too, then force a reconnect before the next lookup.
+			if len(unknown) > 1 {
+				run.dialer.link().discard.Store(false)
+			}
+		case event.Operation == natsjs.OperationFetch && event.Outcome == natsjs.OutcomeInterrupted:
+			if !interrupted {
+				interrupted = true
+				if err := run.nc.ForceReconnect(); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	handler := broker.NewHandler(func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
+		if string(delivery.Message().Body) == "unexpected" {
+			return nil, errors.New("admitted a third callback")
+		}
+		run.dialer.link().discard.Store(true)
+		return broker.Handled{}, nil
+	})
+	_, result := run.start(t, false, handler)
+	err := receive(t, result)
+	if !interrupted || run.nc.Stats().Reconnects == 0 || len(unknown) != 2 || !errors.Is(err, unknown[0]) || !errors.Is(err, unknown[1]) {
+		t.Fatalf("want both ACK failures across a failed lookup and reconnect, interrupted=%t, result=%v", interrupted, err)
+	}
+}
+
+func TestRunServiceBoundsUnconfirmedDeliveries(t *testing.T) {
 	const (
-		batch    = 2
-		messages = 5 * batch
+		batch    = 4
+		messages = 16
 	)
+	for _, tc := range []struct {
+		name          string
+		batchSize     int
+		maxDeliver    int
+		wantDelivered uint64
+	}{
+		{
+			name:          "single",
+			batchSize:     1,
+			maxDeliver:    -1,
+			wantDelivered: 2,
+		},
+		{
+			name:          "batch then single",
+			batchSize:     batch,
+			maxDeliver:    -1,
+			wantDelivered: batch + 1,
+		},
+		{
+			name:          "last attempt",
+			batchSize:     batch,
+			maxDeliver:    1,
+			wantDelivered: 2,
+		},
+		{
+			name:          "finite redelivery",
+			batchSize:     batch,
+			maxDeliver:    3,
+			wantDelivered: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newInterruptedRun(t, false)
+			run.config.BatchSize = tc.batchSize
+			run.config.OperationTimeout = 150 * time.Millisecond
+			run.update(t, func(c *nats.ConsumerConfig) {
+				c.MaxDeliver = tc.maxDeliver
+				c.MaxAckPending = messages
+				c.AckWait = time.Minute
+			})
+			for range messages {
+				run.publish(t, "order")
+			}
+			var unknown []error
+			run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+				if event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown {
+					unknown = append(unknown, event.Err)
+					run.dialer.link().discard.Store(false)
+				}
+			}
+			calls := 0
+			handler := broker.NewHandler(func(context.Context, broker.Delivery) (broker.Disposition, error) {
+				calls++
+				run.dialer.link().discard.Store(true)
+				return broker.Handled{}, nil
+			})
+			_, result := run.start(t, false, handler)
+			err := receive(t, result)
+			if calls != 2 || len(unknown) != 2 {
+				t.Fatalf("callbacks=%d, unknown=%d, want two of each. Result %v", calls, len(unknown), err)
+			}
+			for _, cause := range unknown {
+				if !errors.Is(cause, context.DeadlineExceeded) || !failedOperation(cause, natsjs.OperationAck) || !errors.Is(err, cause) {
+					t.Fatalf("result %v must retain each original ACK timeout, observed %v", err, cause)
+				}
+			}
+			info, err := run.js.ConsumerInfo(run.config.Stream, run.config.Consumer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Delivered.Consumer != tc.wantDelivered {
+				t.Fatalf("server delivered %d messages, want %d", info.Delivered.Consumer, tc.wantDelivered)
+			}
+		})
+	}
+}
+
+func TestRunServiceLeavesInterruptedBatchToJetStream(t *testing.T) {
+	const batch = 3
 	run := newInterruptedRun(t, false)
 	run.config.BatchSize = batch
 	run.update(t, func(c *nats.ConsumerConfig) {
-		c.AckWait = time.Minute
-		c.MaxAckPending = messages
+		c.MaxAckPending = batch
+		c.AckWait = 500 * time.Millisecond
 	})
-	admin := reconnectConnection(t)
-	lookups, err := admin.SubscribeSync("$JS.API.CONSUMER.INFO." + run.config.Stream + "." + run.config.Consumer)
+	run.publish(t, "first", "second", "third")
+	peer, err := run.js.PullSubscribe(
+		run.config.Subjects[0],
+		run.config.Consumer,
+		nats.Bind(run.config.Stream, run.config.Consumer),
+		nats.SkipConsumerLookup(),
+		nats.ManualAck(),
+		nats.AckExplicit(),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = admin.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	var confirmed atomic.Int32
+	defer func() {
+		if err := peer.Unsubscribe(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Hold the first worker at the failed ACK until the peer settles all three redeliveries.
+	unknown := make(chan error, batch)
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
 	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
-		switch {
-		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeConfirmed:
-			confirmed.Add(1)
-		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+		if event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown {
 			run.dialer.link().discard.Store(false)
+			unknown <- event.Err
+			<-resume
 		}
 	}
-	// Only the last message of the first batch is settled. Four failed batches follow.
-	var calls atomic.Int32
-	handler := broker.NewHandler(func(context.Context, broker.Delivery) (broker.Disposition, error) {
-		run.dialer.link().discard.Store(calls.Add(1) != batch)
+	var calls []string
+	handler := broker.NewHandler(func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
+		calls = append(calls, string(delivery.Message().Body))
+		run.dialer.link().discard.Store(len(calls) == 1)
 		return broker.Handled{}, nil
 	})
-	for range messages {
-		run.publish(t, "order")
+	stop, result := run.start(t, false, handler)
+	if cause := receive(t, unknown); !errors.Is(cause, context.DeadlineExceeded) {
+		t.Fatalf("first acknowledgment: %v", cause)
 	}
-	_, result := run.start(t, false, handler)
-	select {
-	case err = <-result:
-	case <-time.After(2 * testTimeout):
-		t.Fatal("run did not stop")
+	for pending := batch; pending > 0; {
+		messages, fetchErr := peer.Fetch(pending, nats.MaxWait(testTimeout))
+		if fetchErr != nil {
+			t.Fatal(fetchErr)
+		}
+		for _, message := range messages {
+			metadata, metaErr := message.Metadata()
+			if metaErr != nil || metadata.NumDelivered != 2 {
+				t.Fatalf("peer expected redelivery, got %v, %v", metadata, metaErr)
+			}
+			if ackErr := message.AckSync(nats.AckWait(testTimeout)); ackErr != nil {
+				t.Fatal(ackErr)
+			}
+		}
+		pending -= len(messages)
 	}
-	if !errors.Is(err, context.DeadlineExceeded) || !failedOperation(err, natsjs.OperationAck) {
-		t.Fatalf("result: %v, want the acknowledgment failure", err)
+	run.assertSettled(t, batch)
+	run.publish(t, "fresh")
+	release()
+	waitUntil(t, func() bool {
+		info, readErr := run.js.ConsumerInfo(run.config.Stream, run.config.Consumer)
+		return readErr == nil && info.AckFloor.Stream == batch+1
+	})
+	stop()
+	if err := receive(t, result); err != nil || !slices.Equal(calls, []string{"first", "fresh"}) {
+		t.Fatalf("callbacks=%v, result=%v, want only first and fresh", calls, err)
 	}
-	if calls.Load() != messages || confirmed.Load() != 1 {
-		t.Fatalf("calls=%d, want %d; confirmed=%d, want 1", calls.Load(), messages, confirmed.Load())
+}
+
+func TestRunServiceContinuesAfterLostAckResponse(t *testing.T) {
+	run := newInterruptedRun(t, false)
+	link := run.dialer.link()
+	release := sync.OnceFunc(func() { close(link.resumeRead) })
+	defer release()
+	unknown := make(chan error, 2)
+	confirmed := make(chan struct{}, 2)
+	run.config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
+		switch {
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown:
+			unknown <- event.Err
+		case event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeConfirmed:
+			confirmed <- struct{}{}
+		}
 	}
-	if err = admin.Flush(); err != nil {
-		t.Fatal(err)
+	var calls []string
+	handler := broker.NewHandler(func(_ context.Context, delivery broker.Delivery) (broker.Disposition, error) {
+		calls = append(calls, string(delivery.Message().Body))
+		if len(calls) == 1 {
+			link.holdRead.Store(true)
+		}
+		return broker.Handled{}, nil
+	})
+	run.publish(t, "first", "second")
+	stop, result := run.start(t, false, handler)
+	if cause := receive(t, unknown); !errors.Is(cause, context.DeadlineExceeded) {
+		t.Fatalf("lost response: %v", cause)
 	}
-	// One lookup at startup and one after each batch, including the first.
-	if pending, _, pendingErr := lookups.Pending(); pendingErr != nil || pending != 6 {
-		t.Fatalf("lookups=%d, want 6: %v", pending, pendingErr)
+	// The separate admin connection sees the committed ACK before the client reads the reply.
+	run.assertSettled(t, 1)
+	release()
+	receive(t, confirmed)
+	stop()
+	if err := receive(t, result); err != nil || !slices.Equal(calls, []string{"first", "second"}) || len(unknown) != 0 {
+		t.Fatalf("callbacks=%v, result=%v, want each delivery once", calls, err)
 	}
+	run.assertSettled(t, 2)
 }
 
 func TestRunServiceContinuesAfterLastInterruptedSettlement(t *testing.T) {
@@ -921,6 +1129,23 @@ func TestRunServiceContinuesAfterLastInterruptedSettlement(t *testing.T) {
 	if err := receive(t, result); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// renewalRaceContext lets renewal cancel the delivery after Err has sampled
+// a live context but before the caller can read its cancellation cause.
+type renewalRaceContext struct {
+	context.Context
+	returning *atomic.Bool
+	release   func()
+}
+
+func (c *renewalRaceContext) Err() error {
+	err := c.Context.Err()
+	if err == nil && c.returning.Swap(false) {
+		c.release()
+		<-c.Done()
+	}
+	return err
 }
 
 func failedOperation(err error, operation string) bool {

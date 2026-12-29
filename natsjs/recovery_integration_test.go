@@ -87,7 +87,7 @@ func retryableStartup(err error) bool {
 func TestRecoveryDeniedAcknowledgmentDoesNotRestart(t *testing.T) {
 	nc := connectConfigured(t, startConfiguredServer(t, restrictedServer), "worker")
 	js, config := provisionTopology(t, nc, nats.MemoryStorage, &nats.ConsumerConfig{
-		AckWait: testTimeout,
+		AckWait: 500 * time.Millisecond,
 	})
 	config.OperationTimeout = 200 * time.Millisecond
 	if _, err := js.Publish(config.Subjects[0], []byte(`{}`)); err != nil {
@@ -116,8 +116,8 @@ func TestRecoveryDeniedAcknowledgmentDoesNotRestart(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- consumer.Run(t.Context(), h) }()
 	err = receive(t, result)
-	if !failedOperation(err, natsjs.OperationAck) || !errors.Is(err, nats.ErrPermissionViolation) ||
-		calls != 1 || factories != 1 || unknown != 1 {
+	if !failedOperation(err, natsjs.OperationAck) || !errors.Is(err, context.DeadlineExceeded) ||
+		calls != 2 || factories != 1 || unknown != 2 {
 		t.Fatalf("result=%v calls=%d factories=%d unknown=%d", err, calls, factories, unknown)
 	}
 	assertPending(t, js, config, 1)

@@ -148,32 +148,62 @@ Pull receive recovery does not add a push recovery policy.
 
 ## Recover settlement and renewal
 
-A timeout, a missing responder or a lost connection during settlement or renewal
-does not stop `Run` for pull and push consumers. The failure is reported as an
-ack, nak, term or renew observation with `OutcomeUnknown` and its original
-error. The rest of a fetched batch is processed as usual. Before the next
-receive, `Run` looks up the bound consumer. It pauses briefly first unless a
-later settlement in the batch was confirmed.
+A missing response leaves the outcome of an ACK, NAK, TERM or InProgress
+request unknown. The server may already have applied the request. The adapter
+records `OutcomeUnknown` with the original error. It never repeats the request,
+sends an opposite command or replays the callback. Handlers must tolerate
+redelivery by JetStream.
 
-The adapter does not repeat the request or the callback. If the server did not
-record the settlement, it redelivers the message after `AckWait`, within
-`MaxDeliver`. The pending delivery counts toward `MaxAckPending` until then.
-Handlers must tolerate a repeated delivery.
+After a timeout, missing responder or recoverable connection interruption,
+`Run` and `RunService` can admit **one more delivery** on the same subscription.
+They pause briefly, wait for the connection and look up the bound consumer.
+The lookup checks that the consumer still exists. Neither a successful lookup
+nor a reconnect confirms a settlement.
 
-`Run` returns the settlement or renewal error when:
+The next delivery can be a new message or a redelivery. A confirmed ACK, NAK
+or TERM clears the previous failure. A successful InProgress only extends
+processing time. If the next delivery also fails, the run returns both errors.
+A terminal receive or lookup failure also retains the previous error. A closed
+or draining connection, missing stream or missing consumer ends the run.
 
-- the connection is closed or draining;
-- the server denies the acknowledgment;
-- it happens before four lookups in a row and the connection and the lookups
-  work. A confirmed settlement or an outage resets the count;
-- a renewal fails on the last attempt allowed by `MaxDeliver`, because the
-  server does not redeliver the unprocessed message;
-- shutdown was already requested.
+This rule bounds additional callbacks. There is no deadline for a new delivery.
+An idle consumer or a prolonged management outage may leave the first failure
+visible only through the observer. Monitor `OutcomeUnknown` by operation.
+The server can report a publish permission violation asynchronously while the
+request itself times out. Handle asynchronous errors on the connection. A
+shared connection's last error cannot reliably identify the failed request.
 
-A settlement that fails on the last attempt does not stop `Run`: the callback
-has completed, and the server does not redeliver the message. A missing consumer
-or stream stops `Run` with the lookup error. A callback error other than the
-cancellation caused by a failed renewal also stops `Run`.
+### Pull batches and delivery attempts
+
+An interrupted settlement or renewal ends processing of the current pull batch.
+Another worker may already have received and settled part of it. With unlimited
+attempts, unprocessed messages remain subject to server redelivery. They can
+occupy `MaxAckPending` slots until `AckWait` expires and can arrive after newer
+messages. The next pull requests one message at a time until a settlement is
+confirmed, then the configured batch size applies again.
+
+With finite `MaxDeliver`, each pull requests one message from the start. This
+avoids spending the last attempt on an unprocessed batch member. It can
+increase the number of pull requests for applications using larger batches.
+Push delivery remains subject to the server's pending limit.
+
+### Renewal and shutdown
+
+A failed renewal cancels the delivery context and suppresses settlement.
+An interrupted renewal on the final attempt ends the run because the server
+cannot redeliver the unfinished work. An interrupted settlement after completed
+processing still allows one more delivery, even on the final attempt.
+
+Recovery requires that the renewal caused the cancellation. A handler can
+return `nil`, the exact `ctx.Err()` or the renewal error from `context.Cause(ctx)`.
+For a non-nil result, the cancellation must already be visible when the
+handler returns. The adapter accepts one `StageHandle` wrapper from
+`broker.NewTypedHandler`. Other wrappers, joined errors and independent
+cancellation remain failures.
+
+A failure during shutdown remains an error. If the parent stops while the
+consumer is already waiting to resume, the usual
+[shutdown results](../README.md#shutdown-results) apply.
 
 ## Replace a failed local run
 
