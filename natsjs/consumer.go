@@ -42,9 +42,10 @@ type ConsumerConfig struct {
 	// one optional trailing dot, matching the native SDK.
 	Domain    string
 	APIPrefix string
-	// BatchSize bounds each fetched pull batch. Zero selects one; push requires
-	// one. Waiting messages
-	// have no keepalive and are left pending when shutdown stops admission.
+	// BatchSize bounds a pull batch. Zero selects one. Push requires one.
+	// Pull fetches one at a time with finite MaxDeliver or while waiting for
+	// a confirmed settlement after an interruption. Prefetched messages have
+	// no keepalive and stay pending if processing stops before admission.
 	BatchSize int
 	// FetchTimeout and OperationTimeout must be positive, or zero for defaults
 	// of one and two seconds. Operations also depend on the borrowed connection's
@@ -126,6 +127,10 @@ func (c *Consumer) Validate(requirements ...broker.Requirement) error {
 }
 
 // Run joins callbacks, renewal, shutdown observation and subscription cleanup.
+// After a temporary settlement or renewal failure, Run can admit one more
+// delivery. A confirmed settlement clears the failure. A second consecutive
+// failure ends the run with both causes. An interrupted renewal on the final
+// delivery attempt always ends the run.
 // Cancellation requests the configured policy and is retained in the result.
 func (c *Consumer) Run(parent context.Context, handler broker.Handler) (result error) {
 	return c.run(parent, handler, false)
@@ -153,7 +158,7 @@ func (c *Consumer) run(parent context.Context, handler broker.Handler, service b
 	run := newConsumerRun(c, parent, service)
 	defer func() { result = run.finish(result) }()
 	// Capture before startup lookup so a reconnect during binding is checked.
-	pull := pullRecovery{
+	recovery := receiveRecovery{
 		reconnects: c.conn.Stats().Reconnects,
 	}
 	js, err := c.jetStream()
@@ -177,31 +182,35 @@ func (c *Consumer) run(parent context.Context, handler broker.Handler, service b
 		result = errors.Join(result, err)
 	}()
 	run.record(parent, Observation{Operation: OperationStartup, Outcome: OutcomeSucceeded})
-	return c.consume(parent, run, js, subscription, remote.MaxDeliver, requirements, handler, &pull)
+	return c.consume(parent, run, js, subscription, remote.MaxDeliver, requirements, handler, &recovery)
 }
 
 func (c *Consumer) consume(
 	parent context.Context, run *consumerRun, js nats.JetStreamContext, subscription *nats.Subscription,
-	maxDeliver int, required requirements, handler broker.Handler, pull *pullRecovery,
+	maxDeliver int, required requirements, handler broker.Handler, recovery *receiveRecovery,
 ) error {
+	var unresolved error
 	for run.allowCallback() {
-		if !c.push {
-			if err, stopped := c.resumePull(parent, run, js, pull); err != nil {
-				if (!run.service && parent.Err() != nil) || (run.service && stopped) {
-					break
-				}
-				return c.fetchFailure(parent, run, err)
+		if err, stopped := c.resumeReceive(parent, run, js, recovery); err != nil {
+			if (!run.service && parent.Err() != nil) || (run.service && stopped) {
+				break
 			}
+			return errors.Join(unresolved, c.fetchFailure(parent, run, err))
+		}
+		// A prefetched message could consume its last attempt without reaching the handler.
+		batch := c.config.BatchSize
+		if maxDeliver > 0 || unresolved != nil {
+			batch = 1
 		}
 		fetchDeadline := errors.New("fetch deadline")
 		ctx, cancel := context.WithTimeoutCause(parent, c.config.FetchTimeout, fetchDeadline)
-		messages, fetchErr := c.receive(ctx, subscription)
+		messages, fetchErr := c.receive(ctx, subscription, batch)
 		fetchStopped := stoppedOperation(parent, ctx, fetchErr, fetchDeadline)
 		cancel()
 		if fetchErr != nil {
-			stop, err := c.handleFetchError(parent, run, fetchErr, fetchStopped, pull)
+			stop, err := c.handleFetchError(parent, run, fetchErr, fetchStopped, recovery)
 			if err != nil {
-				return err
+				return errors.Join(unresolved, err)
 			}
 			if stop {
 				break
@@ -219,16 +228,28 @@ func (c *Consumer) consume(
 			if !run.allowCallback() {
 				break
 			}
-			if err := run.process(message, maxDeliver, required, handler); err != nil {
-				return err
+			err, interrupted := run.process(message, maxDeliver, required, handler)
+			if err == nil {
+				unresolved = nil
+				continue
 			}
+			if !interrupted || parent.Err() != nil || unresolved != nil {
+				return errors.Join(unresolved, err)
+			}
+			unresolved = err
+			recovery.recovering = true
+			if waitForFetchRetry(parent) != nil {
+				return nil
+			}
+			// Another worker may already have settled a redelivery of the remaining messages.
+			break
 		}
 	}
 	return nil
 }
 
 func (c *Consumer) handleFetchError(
-	parent context.Context, run *consumerRun, err error, stopped bool, pull *pullRecovery,
+	parent context.Context, run *consumerRun, err error, stopped bool, recovery *receiveRecovery,
 ) (bool, error) {
 	if (!run.service && parent.Err() != nil) || (run.service && stopped) {
 		return true, nil
@@ -250,7 +271,7 @@ func (c *Consumer) handleFetchError(
 		return false, c.fetchFailure(parent, run, err)
 	}
 	if !c.push {
-		if stopErr := c.pullConnectionError(); stopErr != nil {
+		if stopErr := c.connectionError(); stopErr != nil {
 			return false, c.fetchFailure(parent, run, errors.Join(err, stopErr))
 		}
 		if retryableFetchError(err) {
@@ -262,7 +283,7 @@ func (c *Consumer) handleFetchError(
 					Err:       c.failure(OperationFetch, err),
 				},
 			)
-			pull.recovering = true
+			recovery.recovering = true
 			return waitForFetchRetry(parent) != nil, nil
 		}
 	}
@@ -282,8 +303,8 @@ func (c *Consumer) failure(operation string, err error) error {
 	return operationFailure(c.source(), operation, err)
 }
 
-// pullConnectionError reports terminal connection states during a pull.
-func (c *Consumer) pullConnectionError() error {
+// connectionError reports connection states that cannot recover.
+func (c *Consumer) connectionError() error {
 	switch c.conn.Status() {
 	case nats.CLOSED:
 		return nats.ErrConnectionClosed
@@ -498,9 +519,9 @@ func (c *Consumer) subscriptionSubject() string {
 	return ""
 }
 
-func (c *Consumer) receive(ctx context.Context, subscription *nats.Subscription) ([]*nats.Msg, error) {
+func (c *Consumer) receive(ctx context.Context, subscription *nats.Subscription, batch int) ([]*nats.Msg, error) {
 	if !c.push {
-		return subscription.Fetch(c.config.BatchSize, nats.Context(ctx))
+		return subscription.Fetch(batch, nats.Context(ctx))
 	}
 	message, err := subscription.NextMsgWithContext(ctx)
 	if err != nil {

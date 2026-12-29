@@ -7,7 +7,8 @@ import (
 )
 
 // OperationError identifies a failed native operation and preserves its original
-// cause. Run handles recognized pull receive interruptions internally. An error
+// cause. Run handles recognized pull receive interruptions and temporary
+// acknowledgment failures internally. An error
 // returned by Run does not by itself establish that restarting the run or
 // replaying a delivery is safe. Causes are retained unchanged, including any
 // descriptions supplied by a NATS server. NATS server and SDK error text is

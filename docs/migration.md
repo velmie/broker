@@ -187,6 +187,23 @@ receive interruptions. Observers can distinguish `OutcomeInterrupted` attempts
 from terminal fetch failures. Other errors still require an application-owned
 recovery decision. See [pull receive recovery](../natsjs/docs/consumers.md#recover-pull-receives).
 
+## NATS settlement recovery
+
+In `natsjs/v4` v4.1.0, `Run` and `RunService` can continue after an isolated
+temporary settlement or renewal failure. Review any application restart
+policy. The adapter admits at most one more delivery before a confirmed
+settlement is required. Repeated failures return both causes. Monitor
+`OutcomeUnknown` for each interruption and use the connection's asynchronous
+error handler for permission violations. The adapter retries a recovery lookup
+while JetStream reports temporary unavailability.
+
+Pull consumers with finite `MaxDeliver` now fetch one message at a time,
+even with a larger `BatchSize`. With unlimited attempts, an interruption
+leaves the remaining batch for server redelivery. This can change delivery
+order and increase the reported attempt count. See
+[settlement and renewal recovery](../natsjs/docs/consumers.md#recover-settlement-and-renewal)
+for cancellation rules and final attempts.
+
 ## Retained idempotency records
 
 The earlier idempotency API used `Event.Topic()` in both the key and default

@@ -14,13 +14,19 @@ const (
 	maxWaitingErrorText     = "nats: Exceeded MaxWaiting"
 )
 
-type pullRecovery struct {
+type receiveRecovery struct {
 	recovering bool
 	reconnects uint64
 }
 
-// resumePull verifies the consumer after an interruption before receiving again.
-func (c *Consumer) resumePull(parent context.Context, run *consumerRun, js nats.JetStreamContext, state *pullRecovery) (error, bool) {
+// resumeReceive verifies the consumer after an interruption before receiving again.
+func (c *Consumer) resumeReceive(
+	parent context.Context, run *consumerRun, js nats.JetStreamContext, state *receiveRecovery,
+) (error, bool) {
+	// Push subscriptions follow SDK reconnects unless a reply was interrupted.
+	if c.push && !state.recovering {
+		return nil, false
+	}
 	for {
 		switch c.conn.Status() {
 		case nats.CLOSED:
@@ -42,13 +48,15 @@ func (c *Consumer) resumePull(parent context.Context, run *consumerRun, js nats.
 		if !state.recovering {
 			return nil, false
 		}
-		err, stopped := c.probePullConsumer(parent, js)
+		err, stopped := c.probeConsumer(parent, js)
 		if err == nil {
 			state.recovering = false
 			state.reconnects = current
 			return nil, false
 		}
-		if parent.Err() != nil || !retryableLookupError(err) {
+		// A forced reconnect ends active requests with this error.
+		reconnected := errors.Is(err, nats.ErrConnectionClosed) && c.connectionError() == nil
+		if parent.Err() != nil || (!reconnected && !retryableLookupError(err)) {
 			return err, stopped
 		}
 		run.record(parent, Observation{
@@ -62,8 +70,8 @@ func (c *Consumer) resumePull(parent context.Context, run *consumerRun, js nats.
 	}
 }
 
-// probePullConsumer looks up the bound consumer with a bounded operation time.
-func (c *Consumer) probePullConsumer(parent context.Context, js nats.JetStreamContext) (error, bool) {
+// probeConsumer looks up the bound consumer with a bounded operation time.
+func (c *Consumer) probeConsumer(parent context.Context, js nats.JetStreamContext) (error, bool) {
 	deadline := errors.New("recovery lookup deadline")
 	ctx, cancel := context.WithTimeoutCause(parent, c.config.OperationTimeout, deadline)
 	defer cancel()
@@ -74,7 +82,9 @@ func (c *Consumer) probePullConsumer(parent context.Context, js nats.JetStreamCo
 // retryableLookupError identifies temporary consumer lookup failures.
 func retryableLookupError(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) ||
-		errors.Is(err, nats.ErrJetStreamNotEnabled) || errors.Is(err, nats.ErrReconnectBufExceeded)
+		errors.Is(err, nats.ErrJetStreamNotEnabled) || errors.Is(err, nats.ErrReconnectBufExceeded) ||
+		// A cluster reports this while it elects a leader.
+		errors.Is(err, &nats.APIError{ErrorCode: nats.JSErrCodeJetStreamNotAvailable})
 }
 
 // retryableFetchError identifies interrupted pulls that can be retried.
@@ -85,6 +95,16 @@ func retryableFetchError(err error) bool {
 		errors.Is(err, nats.ErrReconnectBufExceeded) ||
 		err.Error() == serverShutdownErrorText ||
 		err.Error() == maxWaitingErrorText
+}
+
+// Only the request's own error describes its outcome. Asynchronous permission
+// errors belong to the owner of the shared connection.
+func (c *Consumer) interruptedReply(err error) bool {
+	return (errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, nats.ErrReconnectBufExceeded) ||
+		errors.Is(err, nats.ErrConnectionClosed)) && c.connectionError() == nil
 }
 
 // waitForFetchRetry delays a retry unless the caller cancels.

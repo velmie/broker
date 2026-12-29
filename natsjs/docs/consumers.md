@@ -143,13 +143,67 @@ Connection reconnect limits do not bound an outage of JetStream while the NATS
 connection remains connected. If the management service is unavailable, `Run`
 cannot conclusively distinguish unavailable topology from deleted topology.
 
-A restart that interrupts settlement or renewal can still make `Run` return an
-error. The adapter does not replay the callback or infer that an uncertain
-settlement failed. A supervisor may restart the process, and pending deliveries
-follow the server's redelivery policy.
-
 Push consumers use the native synchronous subscription's reconnect behavior.
 Pull receive recovery does not add a push recovery policy.
+
+## Recover settlement and renewal
+
+A missing response leaves the outcome of an ACK, NAK, TERM or InProgress
+request unknown. The server may already have applied the request. The adapter
+records `OutcomeUnknown` with the original error. It never repeats the request,
+sends an opposite command or replays the callback. Handlers must tolerate
+redelivery by JetStream.
+
+After a timeout, missing responder or recoverable connection interruption,
+`Run` and `RunService` can admit **one more delivery** on the same subscription.
+They pause briefly, wait for the connection and look up the bound consumer.
+The lookup checks that the consumer still exists. Neither a successful lookup
+nor a reconnect confirms a settlement.
+
+The next delivery can be a new message or a redelivery. A confirmed ACK, NAK
+or TERM clears the previous failure. A successful InProgress only extends
+processing time. If the next delivery also fails, the run returns both errors.
+A terminal receive or lookup failure also retains the previous error. A closed
+or draining connection, missing stream or missing consumer ends the run.
+
+This rule bounds additional callbacks. There is no deadline for a new delivery.
+An idle consumer or a prolonged management outage may leave the first failure
+visible only through the observer. Monitor `OutcomeUnknown` by operation.
+The server can report a publish permission violation asynchronously while the
+request itself times out. Handle asynchronous errors on the connection. A
+shared connection's last error cannot reliably identify the failed request.
+
+### Pull batches and delivery attempts
+
+An interrupted settlement or renewal ends processing of the current pull batch.
+Another worker may already have received and settled part of it. With unlimited
+attempts, unprocessed messages remain subject to server redelivery. They can
+occupy `MaxAckPending` slots until `AckWait` expires and can arrive after newer
+messages. The next pull requests one message at a time until a settlement is
+confirmed, then the configured batch size applies again.
+
+With finite `MaxDeliver`, each pull requests one message from the start. This
+avoids spending the last attempt on an unprocessed batch member. It can
+increase the number of pull requests for applications using larger batches.
+Push delivery remains subject to the server's pending limit.
+
+### Renewal and shutdown
+
+A failed renewal cancels the delivery context and suppresses settlement.
+An interrupted renewal on the final attempt ends the run because the server
+cannot redeliver the unfinished work. An interrupted settlement after completed
+processing still allows one more delivery, even on the final attempt.
+
+Recovery requires that the renewal caused the cancellation. A handler can
+return `nil`, the exact `ctx.Err()` or the renewal error from `context.Cause(ctx)`.
+For a non-nil result, the cancellation must already be visible when the
+handler returns. The adapter accepts one `StageHandle` wrapper from
+`broker.NewTypedHandler`. Other wrappers, joined errors and independent
+cancellation remain failures.
+
+A failure during shutdown remains an error. If the parent stops while the
+consumer is already waiting to resume, the usual
+[shutdown results](../README.md#shutdown-results) apply.
 
 ## Replace a failed local run
 
@@ -158,8 +212,8 @@ failures that escape `Run`, after the failed run has joined. A replacement
 validates and attaches a new local subscription to the same durable. It does not reset progress or replay a callback directly.
 
 The [orders classifier](../cmd/orders/recovery.go) accepts only startup timeouts
-and inspects every independent cause. Processing, renewal, uncertain settlement
-and cleanup failures remain terminal under that policy. SDK connection recovery
+and inspects every independent cause. Processing, renewal, settlement
+and cleanup failures returned by `Run` remain terminal under that policy. SDK connection recovery
 is configured separately on the connection.
 
 The example deletes its temporary stream after completion because it owns that

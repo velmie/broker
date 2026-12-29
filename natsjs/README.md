@@ -54,7 +54,7 @@ policies are demonstrated in [native sessions](cmd/native/README.md).
 | --- | --- |
 | `Stream`, `Consumer`, `Subjects` | Required binding; diagnostic source is `stream/consumer` |
 | `Domain` or `APIPrefix` | Optional JetStream management/fetch namespace; mutually exclusive |
-| `BatchSize` | Maximum pull batch; zero selects one; push requires one |
+| `BatchSize` | Maximum pull batch. Zero selects one. Push requires one |
 | `FetchTimeout` | Receive wait budget; zero selects one second |
 | `OperationTimeout` | Startup, renewal and terminal-operation budget; zero selects two seconds |
 | `Shutdown` | [Core shutdown policy](../docs/coordinator.md#shutdown) |
@@ -64,10 +64,11 @@ An API prefix may have one trailing dot. Namespace selection affects management,
 binding and fetching, not publication subjects. Invalid or wrong namespaces fail
 before processing. Namespace names must be valid for the native subject rules.
 
-Callbacks run sequentially. Prefetched messages waiting for admission have no
-renewal and remain pending if shutdown stops admission. Keep batches small when
-callbacks may be slow. Operation budgets cooperate with the connection's write
-budget and cannot interrupt unresponsive callbacks or hooks.
+Callbacks run sequentially. Prefetched messages have no renewal while waiting
+for admission. Keep batches small when callbacks may be slow. A pull consumer
+with finite `MaxDeliver` fetches one message at a time to protect the last
+attempt. Operation budgets cooperate with the connection's write budget and
+cannot interrupt unresponsive callbacks or hooks.
 
 ## Select multiple subjects
 
@@ -142,7 +143,8 @@ available through `context.Cause(parent)` and the stop observation. A configured
 grace period is separate: expiration returns an error matching
 `ErrGracePeriodExceeded`. An independent callback, renewal, startup, receive,
 settlement, cleanup or observer failure remains an error, including a timeout
-concurrent with shutdown.
+concurrent with shutdown. A parent stop during the wait to resume after a
+temporary interruption follows the usual shutdown policy.
 
 An immediately canceled callback cooperates when it returns exactly its canceled
 delivery context's `ctx.Err()` after the adapter canceled that context. Wrapped
@@ -177,15 +179,18 @@ Equal requirements are idempotent; conflicting renewal intervals are invalid.
 Renewal cadence must be positive and shorter than remote `AckWait`.
 
 Renewal begins before decoding. A normal callback return stops scheduling and
-joins any active renewal without canceling it. A renewal failure cancels
-processing and suppresses terminal settlement. Graceful shutdown keeps renewal
-active while admitted work finishes. Forced cancellation suppresses terminal
-operations that have not started; admitted operations retain their own budgets
-and join before return.
+joins any active renewal. A renewal failure cancels processing and suppresses
+settlement. Graceful shutdown keeps renewal active while admitted work finishes.
+Forced cancellation suppresses terminal operations that have not started.
+Admitted operations retain their own budgets and join before return.
 
-A confirmed protocol response does not establish exclusive processing or
-exactly-once effects. A failed terminal call can leave the outcome unknown. The
-adapter neither applies an opposite disposition nor replays the callback.
+A confirmed response does not guarantee exclusive processing or exactly-once
+effects. After a temporary settlement or renewal failure, the adapter stops
+processing the current batch and can admit one more delivery. A confirmed
+settlement clears the failure. Two consecutive failures end the run with both
+causes. The adapter never replays the callback or sends a compensating command.
+See [settlement and renewal recovery](docs/consumers.md#recover-settlement-and-renewal)
+for cancellation, last-attempt and redelivery rules.
 
 ## Message mapping
 
@@ -214,10 +219,11 @@ same across all subjects matched by its filters.
 `Observer.Record` receives source, operation, outcome, duration, disposition and
 original `Err` or retry `Cause`. Processing and later acknowledgment are distinct
 records. A fetch with `OutcomeInterrupted` records a pull receive or recovery
-lookup attempt selected for retry and its original error; it does not mean `Run`
-failed. Renewal can overlap processing, so hooks must support concurrency and
-return promptly. A panic disables later hooks for that run; already entered hooks
-still join and their failures remain visible.
+lookup selected for retry and its original error. A settlement or renewal with
+`OutcomeUnknown` received no confirmation. Both outcomes can occur during a run
+that later succeeds. Renewal can overlap processing, so hooks must support
+concurrency and return promptly. A panic disables later hooks for that run.
+Already entered hooks still join and their failures remain visible.
 
 `OperationError` and `FieldError` preserve original causes. Pass original errors
 to `slog` to include their operation and cause text. See

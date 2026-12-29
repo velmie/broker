@@ -108,7 +108,12 @@ func (s *consumerInfoStub) ConsumerInfo(_, _ string, _ ...nats.JSOpt) (*nats.Con
 }
 
 func TestReconnectProbeRetriesTemporaryLookupFailure(t *testing.T) {
-	for _, temporary := range []error{nats.ErrTimeout, nats.ErrJetStreamNotEnabled, nats.ErrReconnectBufExceeded} {
+	unavailable := &nats.APIError{
+		Code:        503,
+		ErrorCode:   nats.JSErrCodeJetStreamNotAvailable,
+		Description: "JetStream system temporarily unavailable",
+	}
+	for _, temporary := range []error{nats.ErrTimeout, nats.ErrJetStreamNotEnabled, nats.ErrReconnectBufExceeded, unavailable} {
 		t.Run(temporary.Error(), func(t *testing.T) {
 			consumer := &Consumer{
 				config: ConsumerConfig{
@@ -118,10 +123,10 @@ func TestReconnectProbeRetriesTemporaryLookupFailure(t *testing.T) {
 				},
 			}
 			js := &consumerInfoStub{errors: []error{temporary, nats.ErrConsumerNotFound}}
-			if err, _ := consumer.probePullConsumer(context.Background(), js); !errors.Is(err, temporary) || !retryableLookupError(err) {
+			if err, _ := consumer.probeConsumer(context.Background(), js); !errors.Is(err, temporary) || !retryableLookupError(err) {
 				t.Fatalf("temporary lookup: %v", err)
 			}
-			err, _ := consumer.probePullConsumer(context.Background(), js)
+			err, _ := consumer.probeConsumer(context.Background(), js)
 			if !errors.Is(err, nats.ErrConsumerNotFound) || retryableLookupError(err) {
 				t.Fatalf("terminal lookup: %v", err)
 			}

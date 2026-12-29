@@ -84,19 +84,17 @@ func retryableStartup(err error) bool {
 	return false
 }
 
-func TestRecoveryUnknownAcknowledgmentDoesNotRestart(t *testing.T) {
-	nc, js, config := provision(t, testTimeout)
+func TestRecoveryDeniedAcknowledgmentDoesNotRestart(t *testing.T) {
+	nc := connectConfigured(t, startConfiguredServer(t, restrictedServer), "worker")
+	js, config := provisionTopology(t, nc, nats.MemoryStorage, &nats.ConsumerConfig{
+		AckWait: 500 * time.Millisecond,
+	})
 	config.OperationTimeout = 200 * time.Millisecond
 	if _, err := js.Publish(config.Subjects[0], []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	admitted, send := make(chan struct{}), make(chan struct{})
 	calls, factories, unknown := 0, 0, 0
 	config.Observer.Record = func(_ context.Context, event natsjs.Observation) {
-		if event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeStarted {
-			close(admitted)
-			<-send
-		}
 		if event.Operation == natsjs.OperationAck && event.Outcome == natsjs.OutcomeUnknown {
 			unknown++
 		}
@@ -116,17 +114,13 @@ func TestRecoveryUnknownAcknowledgmentDoesNotRestart(t *testing.T) {
 		return broker.Handled{}, nil
 	})
 	result := make(chan error, 1)
-	go func() { result <- consumer.Run(context.Background(), h) }()
-	receive(t, admitted)
-	resume := pauseServer(t)
-	close(send)
+	go func() { result <- consumer.Run(t.Context(), h) }()
 	err = receive(t, result)
-	resume()
-	var native *natsjs.OperationError
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &native) || native.Operation != natsjs.OperationAck ||
-		calls != 1 || factories != 1 || unknown != 1 {
+	if !failedOperation(err, natsjs.OperationAck) || !errors.Is(err, context.DeadlineExceeded) ||
+		calls != 2 || factories != 1 || unknown != 2 {
 		t.Fatalf("result=%v calls=%d factories=%d unknown=%d", err, calls, factories, unknown)
 	}
+	assertPending(t, js, config, 1)
 }
 
 func TestRecoveryStopDuringBackoffCreatesNoReplacement(t *testing.T) {

@@ -49,8 +49,9 @@ type Observer struct {
 	// only after admission and add their own finite operation deadline.
 	Begin func(context.Context, DeliveryInfo) context.Context
 	// Record receives original errors, including NATS server and SDK diagnostics.
-	// Callbacks can record these unchanged. Observation fields do not include
-	// message bodies, headers, credentials or raw ACK subjects.
+	// Callbacks can record these unchanged. The adapter does not add message
+	// bodies, headers, credentials or raw ACK subjects to Observation fields. The
+	// text of an original error can name subjects, including an ACK subject.
 	Record func(context.Context, Observation)
 }
 
@@ -64,7 +65,7 @@ type DeliveryInfo struct {
 // Observation separates processing intent from transport results. Cause retains
 // RetryAfter evidence even when Err is nil. Confirmed means a protocol response,
 // not exactly-once effects or an enforceable processing lease. Unknown may have
-// changed server state. Disposition is application-owned and must not be mutated.
+// changed server state and does not indicate that Run has failed. Disposition is application-owned and must not be mutated.
 type Observation struct {
 	Source      string
 	Metadata    nats.MsgMetadata
